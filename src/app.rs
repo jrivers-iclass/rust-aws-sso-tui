@@ -70,6 +70,7 @@ pub struct App {
     pub current_page: CurrentPage,
     pub routes: HashMap<CurrentPage, RouteConfig>,
     pub config_options: ConfigOptions,
+    pub authenticating: bool,
 }
 
 impl Default for App {
@@ -96,6 +97,7 @@ impl Default for App {
             config_options: ConfigOptions {
                 options: vec![],
             },
+            authenticating: false,
         }
     }
 }
@@ -130,6 +132,7 @@ impl App {
 
     /// runs the application's main loop until the user quits
     pub fn run(&mut self, terminal: &mut tui::Tui) -> Result<()> {   
+        log::debug!("Starting application run loop");
         self.routes = self.create_routes();
         self.config_options = ConfigOptions {
             options: vec![
@@ -158,8 +161,12 @@ impl App {
                 None => option.value.clone(),                
             }
         }      
+        
+        log::debug!("Config loaded, starting automatic authentication");
+        // Start automatic authentication on startup
         self.load_aws_config(Some(false));      
 
+        log::debug!("Authentication completed, loading account list");
         self.get_account_list();
                       
         while !self.exit {
@@ -173,19 +180,43 @@ impl App {
         let start_url = self.config_options.options.iter().find(|option| option.name == "start_url").unwrap().value.clone();
         let region = self.config_options.options.iter().find(|option| option.name == "region").unwrap().value.clone();
 
+        log::debug!("Loading AWS config with start_url='{}', region='{}', new_token={:?}", 
+                   start_url, region, new_token);
+
+        // Set authenticating flag before starting authentication
+        self.authenticating = true;
+        self.exit = false; // Reset exit flag
+        
+        log::debug!("Set authenticating=true, calling sso::get_aws_config");
+        
         self.aws_config_provider = match sso::get_aws_config(start_url.as_str(), region.as_str(), self, Some(new_token.unwrap_or(false))) {
-            Ok(access_token) => access_token,
-            Err(_) => ConfigProvider::default(),
+            Ok(access_token) => {
+        log::debug!("AWS config loaded successfully");
+                self.authenticating = false;
+                access_token
+            },
+            Err(e) => {
+                log::error!("Failed to load AWS config: {}", e);
+                self.authenticating = false;
+                self.exit = false; // Reset exit flag after authentication failure
+                ConfigProvider::default()
+            },
         };
+        
+        log::debug!("Set authenticating=false, AWS config loading complete");
     }
 
     pub fn get_account_list(&mut self) {
+        log::debug!("Getting account list");
         if !self.aws_config_provider.account_info_provider.is_none() {
+            log::debug!("AWS config provider available, fetching SSO accounts");
             let sso_accounts = sso::get_sso_accounts(self);
             self.rows = vec![];
             match sso_accounts {
                 Ok(sso_accounts) => {          
+                    log::debug!("Successfully loaded {} SSO accounts", sso_accounts.len());
                     for account in sso_accounts {
+                        log::debug!("Adding account: {} ({})", account.account_name, account.account_id);
                         self.rows.push(AccountRow {
                             account_name: account.account_name,
                             account_id: account.account_id,
@@ -194,6 +225,7 @@ impl App {
                     } 
                 }
                 Err(err) => {
+                    log::error!("Failed to get SSO accounts: {}", err);
                     self.rows.push(AccountRow {
                         account_name: "Error".to_string(),
                         account_id: err.to_string(),
@@ -202,6 +234,7 @@ impl App {
                 }
             }  
         } else {
+            log::warn!("No AWS config provider available");
             self.rows = vec![];
             self.rows.push(AccountRow {
                 account_name: "Error".to_string(),
@@ -269,17 +302,41 @@ impl App {
 
     /// updates the application's self based on user input
     fn handle_events(&mut self) -> Result<()> {
-        match event::read()? {
-            // it's important to check that the event is a key press event as
-            // crossterm also emits key release and repeat events on Windows.
-            Event::Key(key_event) if key_event.kind == KeyEventKind::Press => self
-                .handle_key_event(key_event)
-                .wrap_err_with(|| format!("handling key event failed:\n{key_event:#?}")),
-            _ => Ok(()),
+        use std::time::Duration;
+        
+        // Use poll with timeout to allow UI updates during authentication
+        let timeout = Duration::from_millis(100); // Check for events every 100ms
+        
+        if event::poll(timeout)? {
+            match event::read()? {
+                // it's important to check that the event is a key press event as
+                // crossterm also emits key release and repeat events on Windows.
+                Event::Key(key_event) if key_event.kind == KeyEventKind::Press => self
+                    .handle_key_event(key_event)
+                    .wrap_err_with(|| format!("handling key event failed:\n{key_event:#?}")),
+                _ => Ok(()),
+            }
+        } else {
+            // No events available, return Ok to continue the loop
+            Ok(())
         }
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent) -> Result<()> {
+        use ratatui::crossterm::event::{KeyCode};
+        
+        // Handle ESC key during authentication to cancel
+        if self.authenticating && key_event.code == KeyCode::Esc {
+            self.exit = true;
+            self.token_prompt = "Authentication cancelled by user".to_string();
+            return Ok(());
+        }
+        
+        // Reset exit flag if not authenticating (for normal ESC usage)
+        if !self.authenticating && self.exit {
+            self.exit = false;
+        }
+        
         self.credential_message = "".to_string();
         match self.current_page {
             CurrentPage::AccountList => {
@@ -315,6 +372,7 @@ impl App {
     pub fn exit(&mut self) {
         self.exit = true;
     }
+
 
     pub fn export(&mut self) {
         #[cfg(target_os = "windows")]
